@@ -2,7 +2,8 @@
 """Draw the last few minutes of HHZ for a few MB stations as PNG strips for the Home screen widget.
 
 Runs in GitHub Actions every 5 minutes (see .github/workflows/snapshots.yml). It opens ONE
-SeedLink connection to EarthScope's public real-time server, asks for a time window, filters
+SeedLink connection to EarthScope's public real-time server (v4 over WebSocket, plain TCP as a
+fallback), asks for a time window, filters
 1-10 Hz (causal 4th-order Butterworth, like the live page), and writes:
 
     <out>/plots/<STA>.png   1600 x 400 px, black trace on white, minute marks
@@ -32,12 +33,81 @@ STATIONS = ["BUT", "LIMT", "WFMT", "HRY"]
 
 
 def fetch(server: str, port: int, net: str, stations: list[str], cha: str, t0: UTCDateTime, t1: UTCDateTime, timeout: float) -> Stream:
-    """One SeedLink connection for all stations (selector without location matches any location)."""
+    """Fallback: plain SeedLink v3 over TCP, one connection (selector without location matches any location)."""
     from obspy.clients.seedlink.basic_client import Client
 
     client = Client(server, port=port, timeout=timeout)
     multiselect = ",".join(f"{net}_{s}:{cha}" for s in stations)
     return client._multiselect_request(multiselect, t0, t1)
+
+
+def fetch_ws(url: str, net: str, stations: list[str], cha: str, t0: UTCDateTime, t1: UTCDateTime, timeout: float) -> Stream:
+    """SeedLink v4 over WebSocket (the route the live page uses), one connection for all stations.
+
+    v4 packet: "SE", format, subformat, payload length (uint32 LE), sequence (uint64 LE),
+    station-ID length (uint8), station ID, payload (miniSEED 2 read by ObsPy; miniSEED 3 counted and skipped).
+    """
+    import asyncio
+    import io
+    import struct
+
+    import websockets
+    from obspy import read
+
+    sel = f"*_{cha[0]}_{cha[1]}_{cha[2]}"
+    when = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    async def run() -> Stream:
+        st, skipped, reach, refused = Stream(), 0, {}, set()
+        async with websockets.connect(url, max_size=2**22, open_timeout=20, close_timeout=5,
+                                      user_agent_header="mb-live-snapshots/1.0 (github.com/andresp-wave/mb-live)") as ws:
+            async def text() -> str:
+                r = await asyncio.wait_for(ws.recv(), 20)
+                return r.decode(errors="replace") if isinstance(r, bytes) else r
+
+            await ws.send("HELLO\r\n")
+            hello = ""
+            while hello.count("\n") < 2:
+                hello += await text()
+            print("server:", hello.splitlines()[0][:100], file=sys.stderr)
+            if "SLPROTO:4" not in hello:
+                raise RuntimeError("server does not offer SeedLink v4")
+            cmds = ["SLPROTO 4.0"]
+            for s in stations:
+                cmds += [f"STATION {net}_{s}", f"SELECT {sel}", f"DATA ALL {when(t0)} {when(t1)}"]
+            for c in cmds:
+                await ws.send(c + "\r\n")
+                r = await text()
+                if not r.startswith("OK"):
+                    print(f"{c} -> {r.strip()[:80]}", file=sys.stderr)
+                    if c.startswith("STATION"):
+                        refused.add(c.split("_", 1)[1])
+            await ws.send("END\r\n")
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout
+            while loop.time() < deadline:
+                want = [s for s in stations if s not in refused]
+                if want and all(reach.get(s, t0) >= t1 - 1 for s in want):
+                    break
+                try:
+                    m = await asyncio.wait_for(ws.recv(), max(0.1, deadline - loop.time()))
+                except (asyncio.TimeoutError, websockets.ConnectionClosed):
+                    break
+                if isinstance(m, str) or m[:2] != b"SE":
+                    continue
+                fmt, (n,), sl = m[2:3], struct.unpack_from("<I", m, 4), m[16]
+                payload = m[17 + sl:17 + sl + n]
+                if fmt != b"2":
+                    skipped += 1
+                    continue
+                for tr in read(io.BytesIO(payload), format="MSEED"):
+                    st += tr
+                    reach[tr.stats.station] = max(reach.get(tr.stats.station, t0), tr.stats.endtime)
+        if skipped:
+            print(f"skipped {skipped} packets that were not miniSEED 2", file=sys.stderr)
+        return st
+
+    return asyncio.run(run())
 
 
 def demo(stations: list[str], t0: UTCDateTime, t1: UTCDateTime) -> Stream:
@@ -79,7 +149,8 @@ def plot(tr: Trace | None, t0: UTCDateTime, t1: UTCDateTime, path: Path) -> None
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, required=True, help="output folder (plots/ and latest.json go here)")
-    ap.add_argument("--server", default="rtserve.earthscope.org")
+    ap.add_argument("--ws", default="wss://rtserve.earthscope.org/seedlink", help="SeedLink v4 WebSocket address, tried first")
+    ap.add_argument("--server", default="rtserve.earthscope.org", help="plain SeedLink host, the fallback")
     ap.add_argument("--port", type=int, default=18000)
     ap.add_argument("--net", default="MB")
     ap.add_argument("--stations", default=",".join(STATIONS), help="comma-separated station codes")
@@ -96,11 +167,20 @@ def main() -> int:
     t0 = t1 - a.minutes * 60
     pad = 60                                                  # filter warm-up, trimmed off
     error = None
-    try:
-        st = demo(stations, t0 - pad, t1) if a.demo else fetch(a.server, a.port, a.net, stations, a.channel, t0 - pad, t1, a.timeout)
-    except Exception as e:                                    # still write plots and status
-        st, error = Stream(), f"{type(e).__name__}: {e}"
-        print("SeedLink request failed:", error, file=sys.stderr)
+    st, source = Stream(), "demo"
+    if a.demo:
+        st = demo(stations, t0 - pad, t1)
+    else:
+        for source, get in ((a.ws, lambda: fetch_ws(a.ws, a.net, stations, a.channel, t0 - pad, t1, 45)),
+                            (f"{a.server}:{a.port}", lambda: fetch(a.server, a.port, a.net, stations, a.channel, t0 - pad, t1, a.timeout))):
+            try:
+                st, error = get(), None
+                if len(st):
+                    break
+                error = "no data"
+            except Exception as e:                            # try the next route; still write plots and status
+                error = f"{type(e).__name__}: {e}"
+            print(f"{source} failed: {error}", file=sys.stderr)
 
     (a.out / "plots").mkdir(parents=True, exist_ok=True)
     status = {}
@@ -126,7 +206,7 @@ def main() -> int:
         status[s] = {"last": str(last) if last else None, "behind_s": round(t1 - last, 1) if last else None}
 
     info = {"generated": str(UTCDateTime()), "start": str(t0), "end": str(t1), "minutes": a.minutes,
-            "filter": "1-10 Hz Butterworth, 4 poles, causal", "source": f"{a.server}:{a.port}",
+            "filter": "1-10 Hz Butterworth, 4 poles, causal", "source": source,
             "stations": status, "error": error}
     (a.out / "latest.json").write_text(json.dumps(info, indent=1))
     print(json.dumps(info, indent=1))
